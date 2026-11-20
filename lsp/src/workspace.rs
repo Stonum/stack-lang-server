@@ -211,6 +211,70 @@ fn index_semantics(path: &Path, text: &str) -> Option<Semantics> {
     Some(Semantics::Mlang(Arc::new(model)))
 }
 
+fn is_indexed_source(path: &Path) -> bool {
+    MFileSource::try_from(path).is_ok_and(|source| source.is_module() || source.is_handler())
+        || is_resource(path)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct IndexRoot {
+    pub path: PathBuf,
+    pub recursive: bool,
+}
+
+impl IndexRoot {
+    fn contains(&self, path: &Path) -> bool {
+        if self.recursive {
+            path.starts_with(&self.path)
+        } else {
+            path.parent() == Some(self.path.as_path())
+        }
+    }
+
+    pub fn from_workspace(folders: Option<&[WorkspaceFolder]>) -> Vec<Self> {
+        folders
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|folder| folder.uri.to_file_path().ok())
+            .map(|path| Self {
+                path,
+                recursive: true,
+            })
+            .collect()
+    }
+
+    pub async fn from_settings(path: &str) -> Result<Vec<Self>, WorkspaceInitializationError> {
+        let mut path = PathBuf::from(path);
+        tokio::task::spawn_blocking(move || {
+            if !path.is_file() {
+                path.push("stack.ini");
+            }
+            info!("Get files from ini file {}!", path.display());
+            let ini = Ini::load_from_file_noescape(path)?;
+            let app_path = ini.section(Some("AppPath")).ok_or(
+                WorkspaceInitializationError::SectionNotFound("AppPath".to_string()),
+            )?;
+
+            app_path
+                .get_all("PRG")
+                .chain(app_path.get_all("RS"))
+                .map(|entry| {
+                    let mut path = PathBuf::from(entry);
+                    let recursive = path.ends_with("**");
+                    if recursive {
+                        path.pop();
+                    }
+                    Ok(Self {
+                        path: std::path::absolute(path)?,
+                        recursive,
+                    })
+                })
+                .collect()
+        })
+        .await?
+    }
+}
+
 impl Workspace {
     pub fn new() -> Workspace {
         let core: Arc<[AnyMCoreDefinition]> = load_core_api().into();
@@ -267,10 +331,9 @@ impl Workspace {
 
     /// The editor's workspace folders, even when files are found through `stack.ini`.
     pub fn set_workspace_folders(&self, folders: Option<&[WorkspaceFolder]>) {
-        let folders = folders
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|f| f.uri.to_file_path().ok())
+        let folders = IndexRoot::from_workspace(folders)
+            .into_iter()
+            .map(|root| root.path)
             .collect();
         if let Ok(mut workspace_folders) = self.workspace_folders.write() {
             *workspace_folders = folders;
@@ -306,68 +369,25 @@ impl Workspace {
         let folders = folders.ok_or(WorkspaceInitializationError::FoldersNotFound)?;
         info!("Get files from workspace folders!");
         self.set_workspace_folders(Some(&folders));
-
-        let folders = folders
-            .into_iter()
-            .filter_map(|f| f.uri.to_file_path().ok())
-            .map(|path| (path, true)) // recursively all folders in workspace
-            .collect::<Vec<_>>();
-        let roots: Vec<PathBuf> = folders.iter().map(|(path, _)| path.clone()).collect();
-
-        // The directory walk is blocking synchronous I/O -- keep it off the
-        // async worker so it can't stall unrelated request handling.
-        let files = tokio::task::spawn_blocking(move || get_files(folders)).await??;
-        self.register_files(&roots, files);
-        Ok(())
+        self.discover_files(IndexRoot::from_workspace(Some(&folders)))
+            .await
     }
 
     pub async fn init_with_settings_file(
         &self,
         path: &str,
     ) -> Result<(), WorkspaceInitializationError> {
-        let path = PathBuf::from(path);
+        self.discover_files(IndexRoot::from_settings(path).await?)
+            .await
+    }
 
-        // Reading/parsing the ini file and walking the directories it points
-        // at is all blocking synchronous I/O -- run it on a blocking worker.
-        let (roots, files) = tokio::task::spawn_blocking(move || {
-            let mut path = path;
-            if !path.is_file() {
-                path.push("stack.ini");
-            }
-
-            info!(
-                "Get files from ini file {}!",
-                path.to_str().unwrap_or_default()
-            );
-
-            let ini = Ini::load_from_file_noescape(path)?;
-            let app_path = ini.section(Some("AppPath")).ok_or(
-                WorkspaceInitializationError::SectionNotFound("AppPath".to_string()),
-            )?;
-
-            // programs and resources
-            let folders = app_path
-                .get_all("PRG")
-                .chain(app_path.get_all("RS"))
-                .map(|s| {
-                    let mut path = PathBuf::from(s);
-
-                    // recursively only folders ends with **
-                    let recursively = path.ends_with("**");
-                    if recursively {
-                        path.pop();
-                    }
-                    (path, recursively)
-                })
-                .collect::<Vec<_>>();
-
-            let roots: Vec<PathBuf> = folders.iter().map(|(path, _)| path.clone()).collect();
-            let files = get_files(folders)?;
-            Ok::<_, WorkspaceInitializationError>((roots, files))
-        })
-        .await??;
-
-        self.register_files(&roots, files);
+    pub(crate) async fn discover_files(
+        &self,
+        roots: Vec<IndexRoot>,
+    ) -> Result<(), WorkspaceInitializationError> {
+        let paths: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+        let files = tokio::task::spawn_blocking(move || get_files(roots)).await?;
+        self.register_files(&paths, files);
         Ok(())
     }
 
@@ -853,12 +873,52 @@ impl Workspace {
     pub async fn delete_document(&self, document_url: &Url) {
         self.close_document(document_url).await;
 
-        let path = document_url.to_file_path();
-        if let Ok(path) = path {
-            self.mlang_semantics.remove(&path);
-            self.rx_semantics.remove(&path);
-            self.lint.project_mut().remove(&path);
+        if let Ok(path) = document_url.to_file_path() {
+            self.remove_model(&path);
         }
+    }
+
+    fn remove_model(&self, path: &Path) {
+        self.mlang_semantics.remove(path);
+        self.rx_semantics.remove(path);
+        self.lint.project_mut().remove(path);
+    }
+
+    /// The editor owns open documents. For closed files, reconcile with the
+    /// current disk state so duplicate events and atomic replacements are safe.
+    pub(crate) async fn refresh_closed_file(
+        &self,
+        uri: Url,
+        roots: &[IndexRoot],
+    ) -> Result<(), WorkspaceError> {
+        let Ok(path) = uri.to_file_path() else {
+            return Ok(());
+        };
+        if !is_indexed_source(&path)
+            || !roots.iter().any(|root| root.contains(&path))
+            || self.opened_files.contains_key(&uri)
+        {
+            return Ok(());
+        }
+
+        let source = path.clone();
+        let model = tokio::task::spawn_blocking(move || match std::fs::read_to_string(&source) {
+            Ok(text) => Ok(index_semantics(&source, &text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await??;
+
+        // Keep didOpen from making the document authoritative between the
+        // final check and the index update.
+        if let dashmap::mapref::entry::Entry::Vacant(_closed) = self.opened_files.entry(uri) {
+            if let Some(model) = model {
+                self.insert_model(path, model);
+            } else {
+                self.remove_model(&path);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1127,29 +1187,25 @@ where
         .flat_map(move |(uri, model)| of(model).map(move |d| (&**uri, d)))
 }
 
-fn get_files(to_visit: Vec<(PathBuf, bool)>) -> std::io::Result<Vec<PathBuf>> {
+fn get_files(roots: Vec<IndexRoot>) -> Vec<PathBuf> {
     let mut files = Vec::with_capacity(1000);
 
-    for (path, recursively) in to_visit {
-        let depth = if recursively { usize::MAX } else { 1 };
-        let walker = WalkDir::new(path).max_depth(depth);
+    for root in roots {
+        let depth = if root.recursive { usize::MAX } else { 1 };
+        let walker = WalkDir::new(root.path).max_depth(depth);
 
         let entries = walker
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|entry| entry.file_type().is_file())
-            .filter(|entry| {
-                let path = entry.path();
-                MFileSource::try_from(path).is_ok_and(|m| m.is_module() || m.is_handler())
-                    || is_resource(path)
-            });
+            .filter(|entry| is_indexed_source(entry.path()));
 
         for entry in entries {
             files.push(entry.into_path());
         }
     }
 
-    Ok(files)
+    files
 }
 
 #[cfg(test)]

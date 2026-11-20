@@ -221,3 +221,174 @@ async fn warm_up_asks_the_client_when_initialize_has_no_settings() {
     let (_, warm) = warm_up.published.last().expect("a publish after warm-up");
     assert!(warm.iter().any(|m| is_arity_error(m)), "got {warm:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_watchers_keep_closed_hdl_and_rx_current() {
+    const HANDLER: &str = "Функция 'Handler'(Событие) { Вернуть 1; }";
+    const RESOURCE: &str = r#"<Resources><Select Имя="Records" Обработчик="Handler"/></Resources>"#;
+    let editor = TempDir::new("watch_workspace");
+    let project = TempDir::new("watch_external");
+    project.write("prg/probe.hdl", HANDLER);
+    project.write("prg/old.hdl", "func Old() {}");
+    project.write("prg/gone.hdl", "func Gone() {}");
+    project.write("rx/old.rx", RESOURCE);
+    project.write("rx/gone.rx_api", RESOURCE);
+    editor.write(
+        "stack.ini",
+        &format!(
+            "[AppPath]\nPRG={}/**\nRS={}\n",
+            project.0.join("prg").display(),
+            project.0.join("rx").display()
+        ),
+    );
+    let uri = |path: &str| Url::from_file_path(project.0.join(path)).unwrap();
+    let probe = uri("prg/probe.hdl");
+    let mut client = Client::new();
+    client
+        .request(
+            "initialize",
+            json!({
+                "capabilities": { "workspace": { "didChangeWatchedFiles": {
+                    "dynamicRegistration": true, "relativePatternSupport": true
+                }}},
+                "workspaceFolders": [{
+                    "uri": Url::from_file_path(&editor.0).unwrap(), "name": "editor"
+                }],
+                "initializationOptions": { "ini_path": editor.0.join("stack.ini") }
+            }),
+        )
+        .await;
+    client.notify("initialized", json!({})).await;
+    loop {
+        let request = client.next_from_server().await;
+        if request.method() == "client/registerCapability" {
+            let params = &request.params().unwrap()["registrations"][0];
+            assert_eq!(params["method"], "workspace/didChangeWatchedFiles");
+            let watchers = params["registerOptions"]["watchers"].as_array().unwrap();
+            assert_eq!(watchers.len(), 2);
+            for (watcher, (path, recursive)) in watchers.iter().zip([("prg", true), ("rx", false)])
+            {
+                let glob = &watcher["globPattern"];
+                assert_eq!(
+                    glob["baseUri"],
+                    json!(Url::from_directory_path(project.0.join(path)).unwrap())
+                );
+                assert_eq!(
+                    glob["pattern"].as_str().unwrap().starts_with("**/"),
+                    recursive
+                );
+            }
+            client
+                .reply(request.id().unwrap().clone(), Value::Null)
+                .await;
+            break;
+        }
+        assert!(request.id().is_none(), "unexpected request: {request:?}");
+    }
+    WarmUp::record(&mut client, &probe, 0, |method| {
+        panic!("unexpected request to the client: {method}")
+    })
+    .await;
+    client.open(&probe, HANDLER).await;
+
+    async fn names(client: &mut Client) -> Vec<String> {
+        let response = client
+            .request("workspace/symbol", json!({"query": ""}))
+            .await;
+        let mut names: Vec<_> = response
+            .result()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| symbol["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn references(client: &mut Client, probe: &Url) -> Vec<String> {
+        let response = client
+            .request(
+                "textDocument/references",
+                json!({"textDocument": {"uri": probe}, "position": {"line": 0, "character": 11},
+                "context": {"includeDeclaration": false}}),
+            )
+            .await;
+        let mut files: Vec<_> = response
+            .result()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|location| location["uri"].as_str().unwrap().to_owned())
+            .collect();
+        files.sort();
+        files
+    }
+
+    assert_eq!(names(&mut client).await, ["Gone", "Handler", "Old"]);
+    assert_eq!(
+        references(&mut client, &probe).await,
+        [uri("rx/gone.rx_api").as_str(), uri("rx/old.rx").as_str()]
+    );
+    project.write("prg/old.hdl", "func Changed() {}");
+    project.write("prg/nested/new.HDL", "func Added() {}");
+    std::fs::remove_file(project.0.join("prg/gone.hdl")).unwrap();
+    project.write("rx/old.rx", "<Resources/>");
+    std::fs::rename(
+        project.0.join("rx/gone.rx_api"),
+        project.0.join("rx/new.RX_API"),
+    )
+    .unwrap();
+    project.write("rx/nested/ignored.rx", RESOURCE);
+    let changes = json!({"changes": [
+        {"uri": uri("prg/old.hdl"), "type": 2},
+        {"uri": uri("prg/old.hdl"), "type": 3},
+        {"uri": uri("prg/nested/new.HDL"), "type": 1},
+        {"uri": uri("prg/gone.hdl"), "type": 3},
+        {"uri": uri("rx/old.rx"), "type": 2},
+        {"uri": uri("rx/gone.rx_api"), "type": 3},
+        {"uri": uri("rx/new.RX_API"), "type": 1},
+        {"uri": uri("rx/nested/ignored.rx"), "type": 1}
+    ]});
+    for _ in 0..2 {
+        client
+            .notify("workspace/didChangeWatchedFiles", changes.clone())
+            .await;
+        assert_eq!(names(&mut client).await, ["Added", "Changed", "Handler"]);
+        assert_eq!(
+            references(&mut client, &probe).await,
+            [uri("rx/new.RX_API").as_str()]
+        );
+    }
+
+    let open = uri("prg/old.hdl");
+    client.open(&open, "func Changed() {}").await;
+    client
+        .notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": open, "version": 2},
+                "contentChanges": [{"text": "func Unsaved() {}"}]
+            }),
+        )
+        .await;
+    project.write("prg/old.hdl", "func Disk() {}");
+    client
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": [
+                {"uri": open, "type": 2}
+            ]}),
+        )
+        .await;
+    assert_eq!(names(&mut client).await, ["Added", "Handler", "Unsaved"]);
+    client
+        .notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": open}}),
+        )
+        .await;
+    assert_eq!(names(&mut client).await, ["Added", "Disk", "Handler"]);
+}

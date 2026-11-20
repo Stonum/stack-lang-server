@@ -1,24 +1,27 @@
 #![allow(deprecated)]
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use log::{error, info, trace};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::workspace::{DocumentDiagnostics, Workspace, WorkspaceError};
+use crate::workspace::{DocumentDiagnostics, IndexRoot, Workspace, WorkspaceError};
 
 use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::lsp_types::notification::Notification;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
-use std::time::Instant;
+type WatchedRoots = Arc<tokio::sync::Mutex<Vec<IndexRoot>>>;
 
 pub struct Backend {
     client: Client,
     workspace: Arc<Workspace>,
     startup: Mutex<Startup>,
+    watched_roots: WatchedRoots,
 }
 
 impl Backend {
@@ -27,6 +30,7 @@ impl Backend {
             client,
             workspace: Arc::new(Workspace::new()),
             startup: Mutex::default(),
+            watched_roots: WatchedRoots::default(),
         }
     }
 }
@@ -38,6 +42,7 @@ struct Startup {
     ini_path: Option<String>,
     code_lens_refresh: bool,
     semantic_tokens_refresh: bool,
+    watched_files: Option<DidChangeWatchedFilesClientCapabilities>,
 }
 
 #[tower_lsp::async_trait]
@@ -63,6 +68,7 @@ impl LanguageServer for Backend {
             semantic_tokens_refresh: workspace_capabilities
                 .and_then(|w| w.semantic_tokens.as_ref()?.refresh_support)
                 .unwrap_or(false),
+            watched_files: workspace_capabilities.and_then(|w| w.did_change_watched_files),
         };
         if let Ok(mut current) = self.startup.lock() {
             *current = startup;
@@ -132,12 +138,15 @@ impl LanguageServer for Backend {
 
         let client = self.client.clone();
         let workspace = Arc::clone(&self.workspace);
+        let watched_roots = Arc::clone(&self.watched_roots);
         let startup = self
             .startup
             .lock()
             .map(|mut startup| std::mem::take(&mut *startup))
             .unwrap_or_default();
-        tokio::spawn(async move { warm_up_workspace(client, workspace, startup).await });
+        tokio::spawn(
+            async move { warm_up_workspace(client, workspace, watched_roots, startup).await },
+        );
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -157,7 +166,11 @@ impl LanguageServer for Backend {
         trace!("did_close {}", &file_uri);
 
         self.workspace.close_document(&file_uri).await;
-        self.publish_diagnostics(file_uri, vec![]).await;
+        self.publish_diagnostics(file_uri.clone(), vec![]).await;
+        let roots = self.watched_roots.lock().await;
+        if let Err(error) = self.workspace.refresh_closed_file(file_uri, &roots).await {
+            error!("Reconcile closed document: {error}");
+        }
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
@@ -178,39 +191,21 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let roots = self.watched_roots.lock().await;
+        let mut seen = HashSet::new();
         for change in params.changes {
             trace!(
                 "did_change_watched_files {} - {:?}",
                 &change.uri, change.typ
             );
 
-            match change.typ {
-                FileChangeType::CREATED | FileChangeType::CHANGED => {
-                    let text = async {
-                        let file = change.uri.to_file_path().ok()?;
-                        tokio::fs::read_to_string(&file).await.ok()
-                    }
-                    .await;
-
-                    if let Some(text) = text {
-                        let file_uri = change.uri.clone();
-
-                        match self.workspace.reload_document(change.uri, text).await {
-                            Ok(diagnostics) => {
-                                publish_document(&self.client, file_uri, diagnostics).await
-                            }
-                            Err(e) if e.is_unsupported_document() => {
-                                trace!("Change workspace document: {e}")
-                            }
-                            Err(e) => error!("Change workspace document: {e}"),
-                        }
-                    }
-                }
-                FileChangeType::DELETED => {
-                    self.workspace.delete_document(&change.uri).await;
-                    self.publish_diagnostics(change.uri, vec![]).await;
-                }
-                _ => {}
+            if matches!(
+                change.typ,
+                FileChangeType::CREATED | FileChangeType::CHANGED | FileChangeType::DELETED
+            ) && seen.insert(change.uri.clone())
+                && let Err(error) = self.workspace.refresh_closed_file(change.uri, &roots).await
+            {
+                error!("Refresh watched file: {error}");
             }
         }
     }
@@ -391,7 +386,12 @@ async fn send_status_bar_notofication(client: &Client, msg: &str) {
 }
 
 /// Discovers the workspace files and builds the semantic cache
-async fn warm_up_workspace(client: Client, workspace: Arc<Workspace>, mut startup: Startup) {
+async fn warm_up_workspace(
+    client: Client,
+    workspace: Arc<Workspace>,
+    watched_roots: WatchedRoots,
+    mut startup: Startup,
+) {
     let start = Instant::now();
     info!("Start workspace initialization");
     send_status_bar_notofication(&client, "Workspace initialization - loading settings").await;
@@ -412,34 +412,37 @@ async fn warm_up_workspace(client: Client, workspace: Arc<Workspace>, mut startu
 
     send_status_bar_notofication(&client, "Workspace initialization - getting files").await;
 
-    match settings_path {
-        Some(path) if !path.is_empty() => {
-            if let Err(error) = workspace.init_with_settings_file(&path).await {
-                error!("Initialization error: {error}");
+    let workspace_roots = IndexRoot::from_workspace(folders.as_deref());
+    let roots = match settings_path.filter(|path| !path.is_empty()) {
+        Some(path) => match IndexRoot::from_settings(&path).await {
+            Ok(roots) => roots,
+            Err(error) => {
+                error!("Initialization error: {error}; falling back to workspace folders");
+                workspace_roots
+            }
+        },
+        None => workspace_roots,
+    };
+    {
+        // Subscribe before the scan, and apply any queued events after
+        // warm-up so its disk snapshot can't overwrite a newer event.
+        let mut watched_roots = watched_roots.lock().await;
+        if let Some(capabilities) = startup.watched_files {
+            register_file_watchers(&client, capabilities, &roots).await;
+        }
+        if let Err(error) = workspace.discover_files(roots.clone()).await {
+            error!("Initialization error: {error}");
+        }
+        *watched_roots = roots;
 
-                // try init from workspace folders
-                info!("Trying initialization from workspace folders");
-                if let Err(error) = workspace.init_with_workspace_folders(folders).await {
-                    error!("Initialization error: {error}");
-                    return;
-                }
-            }
-        }
-        _ => {
-            if let Err(error) = workspace.init_with_workspace_folders(folders).await {
-                error!("{error}");
-                return;
-            }
-        }
+        send_status_bar_notofication(
+            &client,
+            "Workspace initialization - updating semantic information",
+        )
+        .await;
+        workspace.update_semantic_information().await;
     }
 
-    send_status_bar_notofication(
-        &client,
-        "Workspace initialization - updating semantic information",
-    )
-    .await;
-
-    workspace.update_semantic_information().await;
     publish_opened_diagnostics(&client, &workspace).await;
 
     info!(
@@ -450,6 +453,64 @@ async fn warm_up_workspace(client: Client, workspace: Arc<Workspace>, mut startu
     send_status_bar_notofication(&client, "").await;
 
     refresh_views(&client, &startup).await;
+}
+
+async fn register_file_watchers(
+    client: &Client,
+    capabilities: DidChangeWatchedFilesClientCapabilities,
+    roots: &[IndexRoot],
+) {
+    if capabilities.dynamic_registration != Some(true) || roots.is_empty() {
+        return;
+    }
+
+    const FILES: &str = "*.{[pP][rR][gG],[hH][dD][lL],[rR][xX]*}";
+    let mut watchers = Vec::new();
+    if capabilities.relative_pattern_support == Some(true) {
+        let mut seen = HashSet::new();
+        for root in roots.iter().filter(|root| seen.insert(*root)) {
+            if let Ok(uri) = Url::from_directory_path(&root.path) {
+                let pattern = if root.recursive {
+                    format!("**/{FILES}")
+                } else {
+                    FILES.to_owned()
+                };
+                watchers.push(FileSystemWatcher {
+                    glob_pattern: GlobPattern::Relative(RelativePattern {
+                        base_uri: OneOf::Right(uri),
+                        pattern,
+                    }),
+                    kind: None,
+                });
+            }
+        }
+    } else {
+        watchers.push(FileSystemWatcher {
+            glob_pattern: GlobPattern::String(format!("**/{FILES}")),
+            kind: None,
+        });
+    }
+    if watchers.is_empty() {
+        return;
+    }
+
+    let registration = Registration {
+        id: "stack-index-files".to_owned(),
+        method: "workspace/didChangeWatchedFiles".to_owned(),
+        register_options: Some(serde_json::json!(
+            DidChangeWatchedFilesRegistrationOptions { watchers }
+        )),
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        client.register_capability(vec![registration]),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => error!("Register file watchers: {error}"),
+        Err(error) => error!("Register file watchers: {error}"),
+    }
 }
 
 /// Documents opened during the warm-up were served from an empty index.

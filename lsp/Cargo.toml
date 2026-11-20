@@ -29,7 +29,7 @@ xml_lint = { workspace = true }
 env_logger = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 dashmap = { workspace = true }
 tower-lsp = { workspace = true }
 log = { workspace = true }
@@ -43,9 +43,6 @@ chrono = { workspace = true }
 biome_rowan = { workspace = true }
 
 [dev-dependencies]
-# `tokio::time::timeout` in the concurrency regression tests; the main
-# dependency doesn't pull in the `time` feature.
-tokio = { workspace = true, features = ["time"] }
 # drive `Backend` through `LspService` and play the client side of its socket
 futures = "0.3"
 tower = { version = "0.4", features = ["util"] }
