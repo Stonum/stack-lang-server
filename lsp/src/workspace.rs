@@ -484,13 +484,13 @@ impl Workspace {
             return Ok(None);
         }
 
-        let mut markups = get_hover(&semantic_info, self.core.iter().map(|d| (uri, d)));
-        if markups.is_empty() {
-            markups = self.project().hover(&semantic_info);
+        let mut blocks = get_hover(&semantic_info, self.core.iter().map(|d| (uri, d)));
+        if blocks.is_empty() {
+            blocks = self.project().hover(&semantic_info);
         }
 
         Ok(Some(Hover {
-            contents: HoverContents::Array(markups),
+            contents: HoverContents::Scalar(MarkedString::String(blocks.join("\n\n"))),
             range: None,
         }))
     }
@@ -1018,7 +1018,7 @@ impl Project {
         }
     }
 
-    fn hover(&self, info: &SemanticInfo) -> Vec<MarkedString> {
+    fn hover(&self, info: &SemanticInfo) -> Vec<String> {
         let roots = &self.roots;
         let mut markups =
             get_project_hover(info, definitions(&self.mlang, |m| m.definitions()), roots);

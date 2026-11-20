@@ -292,6 +292,60 @@ async fn initial_workspace_roots_respect_explicit_folders_and_legacy_root_uri() 
     }
 }
 
+#[tokio::test]
+async fn hover_sends_one_markdown_string_for_any_number_of_matches() {
+    let dir = TempDir::new("hover_overloads");
+    dir.write("first.prg", "func HoverExample() {}");
+    dir.write("copy.prg", "func HoverExample() {}");
+    dir.write("single.prg", "func HoverSingle() {}");
+    dir.write(
+        "overload.prg",
+        r#"func HoverExample(value) "Documentation for the overload." {}"#,
+    );
+    let folder = Url::from_file_path(&dir.0).unwrap();
+    let caller = Url::from_file_path(dir.0.join("caller.prg")).unwrap();
+
+    let mut client = Client::new();
+    client
+        .request(
+            "initialize",
+            json!({
+                "capabilities": {"textDocument": {"hover": {"contentFormat": ["markdown"]}}},
+                "workspaceFolders": [{"uri": folder, "name": "test"}],
+                "initializationOptions": {"ini_path": ""}
+            }),
+        )
+        .await;
+    client.notify("initialized", json!({})).await;
+    WarmUp::record(&mut client, &caller, 0, |method| {
+        panic!("unexpected request to the client: {method}")
+    })
+    .await;
+    client
+        .open(
+            &caller,
+            "var first = HoverExample();\nvar other = HoverSingle();\nvar third = HoverMissing();\n",
+        )
+        .await;
+
+    for (line, expected) in [
+        (
+            0,
+            "```stack\nfunc HoverExample()\n```\n\n```stack\nfunc HoverExample(value)\n```  \nDocumentation for the overload.",
+        ),
+        (1, "```stack\nfunc HoverSingle()\n```"),
+        (2, ""),
+    ] {
+        let response = client
+            .request(
+                "textDocument/hover",
+                json!({"textDocument": {"uri": caller}, "position": {"line": line, "character": 14}}),
+            )
+            .await;
+        assert_eq!(response.result().unwrap()["contents"], expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_watchers_keep_closed_hdl_and_rx_current() {
     const HANDLER: &str = "Функция 'Handler'(Событие) { Вернуть 1; }";

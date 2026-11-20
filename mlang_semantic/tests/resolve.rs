@@ -11,7 +11,7 @@ use mlang_semantic::{
     semantics,
 };
 use mlang_syntax::MFileSource;
-use tower_lsp::lsp_types::{Location, MarkedString, Url};
+use tower_lsp::lsp_types::{Location, Url};
 
 const SRC: &str = r#"func f(a) {}
 func f(a, b) {}
@@ -102,12 +102,6 @@ fn hover(pattern: &str) -> Vec<String> {
     )
     .unwrap_or_else(|| panic!("no info at `{pattern}`"));
     get_hover(&info, model.definitions().map(|d| (uri(), d)))
-        .into_iter()
-        .map(|m| match m {
-            MarkedString::String(s) => s,
-            MarkedString::LanguageString(s) => s.value,
-        })
-        .collect()
 }
 
 fn references(pattern: &str) -> Vec<String> {

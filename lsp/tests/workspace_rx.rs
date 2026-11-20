@@ -171,23 +171,17 @@ impl Fixture {
         self.texts(&locations)
     }
 
-    async fn hover(&self, file: &str, pattern: &str) -> Vec<String> {
+    async fn hover(&self, file: &str, pattern: &str) -> String {
         let hover = self
             .workspace
             .hover(&self.uri(file), Self::position(file, pattern))
             .await
             .expect("hover")
             .expect("Some");
-        let HoverContents::Array(markups) = hover.contents else {
-            panic!("expected an array of markups");
+        let HoverContents::Scalar(MarkedString::String(markdown)) = hover.contents else {
+            panic!("expected a Markdown string");
         };
-        markups
-            .into_iter()
-            .map(|m| match m {
-                MarkedString::String(s) => s,
-                MarkedString::LanguageString(s) => s.value,
-            })
-            .collect()
+        markdown
     }
 
     /// `(line, title, targets)` of each lens; targets as `file:text`.
@@ -327,14 +321,14 @@ async fn references_from_handlers_and_selects_find_resource_attributes() {
     );
 }
 
-/// `file:line` of the declaration link in each markup.
-fn declared_at(markups: &[String]) -> Vec<String> {
-    markups
-        .iter()
-        .map(|m| {
-            let end = m.rfind("](file").expect("a declaration link");
-            let start = m[..end].rfind('[').unwrap();
-            m[start + 1..end].to_string()
+/// `file:line` of each declaration link in the hover.
+fn declared_at(markdown: &str) -> Vec<&str> {
+    markdown
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix('[')?
+                .split_once("](file")
+                .map(|(label, _)| label)
         })
         .collect()
 }
@@ -346,9 +340,10 @@ async fn handler_hover_shows_only_same_named_handlers() {
 
     let markups = f.hover("prg/app.hdl", "'М$одуль.Записи_АПИ'").await;
     assert_eq!(declared_at(&markups), ["prg/app.hdl:6"]);
-    assert!(markups[0].contains(&format!("[prg/app.hdl:6]({hdl}#L6)")));
+    assert!(markups.contains(&format!("[prg/app.hdl:6]({hdl}#L6)")));
 
-    let mut declared = declared_at(&f.hover("prg/app.hdl", "'З$аписи'(").await);
+    let markdown = f.hover("prg/app.hdl", "'З$аписи'(").await;
+    let mut declared = declared_at(&markdown);
     declared.sort();
     assert_eq!(declared, ["prg/app.hdl:1", "prg/more.hdl:1"]);
 }
@@ -602,17 +597,10 @@ async fn expression_hover_is_the_same_as_in_programs() {
         .expect("Some");
     let in_resource = f.hover("rx/expr.rx", "Выч$ислить(").await;
 
-    let HoverContents::Array(in_program) = in_program.contents else {
-        panic!("expected an array of markups");
+    let HoverContents::Scalar(MarkedString::String(in_program)) = in_program.contents else {
+        panic!("expected a Markdown string");
     };
-    let in_program: Vec<_> = in_program
-        .into_iter()
-        .map(|m| match m {
-            MarkedString::String(s) => s,
-            MarkedString::LanguageString(s) => s.value,
-        })
-        .collect();
     assert_eq!(in_resource, in_program);
     // highlighted as mlang in any document
-    assert!(in_resource[0].starts_with("```stack\n"), "{in_resource:?}");
+    assert!(in_resource.starts_with("```stack\n"), "{in_resource:?}");
 }

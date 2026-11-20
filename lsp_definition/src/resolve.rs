@@ -2,8 +2,7 @@ use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use tower_lsp::lsp_types::{
-    Documentation, Location, MarkedString, ParameterInformation, ParameterLabel,
-    SignatureInformation, Url,
+    Documentation, Location, ParameterInformation, ParameterLabel, SignatureInformation, Url,
 };
 
 use crate::members::class_members;
@@ -32,14 +31,15 @@ where
         .collect()
 }
 
-pub fn get_hover<'a, I, D>(info: &SemanticInfo, definitions: I) -> Vec<MarkedString>
+pub fn get_hover<'a, I, D>(info: &SemanticInfo, definitions: I) -> Vec<String>
 where
     I: IntoIterator<Item = (&'a Url, &'a D)>,
     D: CodeSymbolDefinition + MarkupDefinition + 'a,
 {
     resolve(info, definitions, Mode::Hover)
         .into_iter()
-        .map(|(_, d)| MarkedString::String(d.full_markdown()))
+        .map(|(_, d)| d.full_markdown())
+        .unique()
         .collect()
 }
 
@@ -49,7 +49,7 @@ pub fn get_project_hover<'a, I, D>(
     info: &SemanticInfo,
     definitions: I,
     roots: &[PathBuf],
-) -> Vec<MarkedString>
+) -> Vec<String>
 where
     I: IntoIterator<Item = (&'a Url, &'a D)>,
     D: CodeSymbolDefinition + MarkupDefinition + LocationDefinition + 'a,
@@ -63,8 +63,9 @@ where
                 markdown.push_str("  \n");
                 markdown.push_str(&location_link(uri, d.id_range().start.line, roots));
             }
-            MarkedString::String(markdown)
+            markdown
         })
+        .unique()
         .collect()
 }
 
