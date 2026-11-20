@@ -39,6 +39,8 @@ impl Backend {
 #[derive(Default)]
 struct Startup {
     folders: Option<Vec<WorkspaceFolder>>,
+    root_uri: Option<Url>,
+    workspace_folders_supported: bool,
     ini_path: Option<String>,
     code_lens_refresh: bool,
     semantic_tokens_refresh: bool,
@@ -60,6 +62,10 @@ impl LanguageServer for Backend {
         let workspace_capabilities = params.capabilities.workspace.as_ref();
         let startup = Startup {
             folders: params.workspace_folders,
+            root_uri: params.root_uri,
+            workspace_folders_supported: workspace_capabilities
+                .and_then(|w| w.workspace_folders)
+                .unwrap_or(false),
             ini_path: settings.ini_path.clone(),
             code_lens_refresh: settings.lens_enabled
                 && workspace_capabilities
@@ -83,7 +89,7 @@ impl LanguageServer for Backend {
             workspace: Some(WorkspaceServerCapabilities {
                 workspace_folders: Some(WorkspaceFoldersServerCapabilities {
                     supported: Some(true),
-                    change_notifications: Some(OneOf::Left(true)),
+                    change_notifications: None,
                 }),
                 file_operations: None,
             }),
@@ -403,10 +409,26 @@ async fn warm_up_workspace(
 
     let folders = match startup.folders.take() {
         Some(folders) => Some(folders),
-        None => client.workspace_folders().await.unwrap_or_else(|e| {
-            error!("Error receiving workspace folders: {e}");
-            None
-        }),
+        None => {
+            let folders = if startup.workspace_folders_supported || startup.root_uri.is_none() {
+                client.workspace_folders().await.unwrap_or_else(|e| {
+                    error!("Error receiving workspace folders: {e}");
+                    None
+                })
+            } else {
+                None
+            };
+            folders.or_else(|| {
+                let uri = startup.root_uri.take()?;
+                let path = uri.to_file_path().ok()?;
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                Some(vec![WorkspaceFolder { uri, name }])
+            })
+        }
     };
     workspace.set_workspace_folders(folders.as_deref());
 

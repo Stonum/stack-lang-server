@@ -79,6 +79,20 @@ impl Client {
         self.notify("textDocument/didOpen", params).await;
     }
 
+    async fn symbol_names(&mut self) -> Vec<String> {
+        let response = self.request("workspace/symbol", json!({"query": ""})).await;
+        let mut names: Vec<_> = response
+            .result()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| symbol["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     async fn next_from_server(&mut self) -> Request {
         tokio::time::timeout(Duration::from_secs(30), self.from_server.recv())
             .await
@@ -222,6 +236,62 @@ async fn warm_up_asks_the_client_when_initialize_has_no_settings() {
     assert!(warm.iter().any(|m| is_arity_error(m)), "got {warm:?}");
 }
 
+#[tokio::test]
+async fn initial_workspace_roots_respect_explicit_folders_and_legacy_root_uri() {
+    let first = TempDir::new("initial_root_first");
+    let second = TempDir::new("initial_root_second");
+    let legacy = TempDir::new("initial_root_legacy");
+    first.write("first.prg", "func FirstRoot() {}");
+    second.write("second.hdl", "func SecondRoot() {}");
+    legacy.write("legacy.prg", "func LegacyRoot() {}");
+    let uri = |dir: &TempDir| Url::from_file_path(&dir.0).unwrap();
+    let cases: [(Value, &[&str]); 3] = [
+        (
+            json!({
+                "capabilities": {"workspace": {"workspaceFolders": true}},
+                "workspaceFolders": [
+                    {"uri": uri(&first), "name": "first"},
+                    {"uri": uri(&second), "name": "second"}
+                ],
+                "rootUri": uri(&legacy),
+                "initializationOptions": {"ini_path": first.0.join("missing.ini")}
+            }),
+            &["FirstRoot", "SecondRoot"],
+        ),
+        (
+            json!({
+                "capabilities": {"workspace": {"workspaceFolders": true}},
+                "workspaceFolders": [],
+                "rootUri": uri(&legacy),
+                "initializationOptions": {"ini_path": ""}
+            }),
+            &[],
+        ),
+        (
+            json!({
+                "capabilities": {},
+                "rootUri": uri(&legacy),
+                "initializationOptions": {"ini_path": ""}
+            }),
+            &["LegacyRoot"],
+        ),
+    ];
+
+    for (params, expected) in cases {
+        let mut client = Client::new();
+        let response = client.request("initialize", params).await;
+        let capability =
+            &response.result().unwrap()["capabilities"]["workspace"]["workspaceFolders"];
+        assert_eq!(capability, &json!({"supported": true}));
+        client.notify("initialized", json!({})).await;
+        WarmUp::record(&mut client, &uri(&first), 0, |method| {
+            panic!("unexpected request to the client: {method}")
+        })
+        .await;
+        assert_eq!(client.symbol_names().await, expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_watchers_keep_closed_hdl_and_rx_current() {
     const HANDLER: &str = "Функция 'Handler'(Событие) { Вернуть 1; }";
@@ -291,22 +361,6 @@ async fn registered_watchers_keep_closed_hdl_and_rx_current() {
     .await;
     client.open(&probe, HANDLER).await;
 
-    async fn names(client: &mut Client) -> Vec<String> {
-        let response = client
-            .request("workspace/symbol", json!({"query": ""}))
-            .await;
-        let mut names: Vec<_> = response
-            .result()
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|symbol| symbol["name"].as_str().unwrap().to_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
     async fn references(client: &mut Client, probe: &Url) -> Vec<String> {
         let response = client
             .request(
@@ -327,7 +381,7 @@ async fn registered_watchers_keep_closed_hdl_and_rx_current() {
         files
     }
 
-    assert_eq!(names(&mut client).await, ["Gone", "Handler", "Old"]);
+    assert_eq!(client.symbol_names().await, ["Gone", "Handler", "Old"]);
     assert_eq!(
         references(&mut client, &probe).await,
         [uri("rx/gone.rx_api").as_str(), uri("rx/old.rx").as_str()]
@@ -356,7 +410,7 @@ async fn registered_watchers_keep_closed_hdl_and_rx_current() {
         client
             .notify("workspace/didChangeWatchedFiles", changes.clone())
             .await;
-        assert_eq!(names(&mut client).await, ["Added", "Changed", "Handler"]);
+        assert_eq!(client.symbol_names().await, ["Added", "Changed", "Handler"]);
         assert_eq!(
             references(&mut client, &probe).await,
             [uri("rx/new.RX_API").as_str()]
@@ -383,12 +437,12 @@ async fn registered_watchers_keep_closed_hdl_and_rx_current() {
             ]}),
         )
         .await;
-    assert_eq!(names(&mut client).await, ["Added", "Handler", "Unsaved"]);
+    assert_eq!(client.symbol_names().await, ["Added", "Handler", "Unsaved"]);
     client
         .notify(
             "textDocument/didClose",
             json!({"textDocument": {"uri": open}}),
         )
         .await;
-    assert_eq!(names(&mut client).await, ["Added", "Disk", "Handler"]);
+    assert_eq!(client.symbol_names().await, ["Added", "Disk", "Handler"]);
 }
