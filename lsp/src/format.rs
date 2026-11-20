@@ -1,6 +1,6 @@
 use line_index::{LineCol, LineColRange};
 use mlang_formatter::{IndentStyle, IndentWidth, LineWidth};
-use mlang_syntax::MFileSource;
+use mlang_syntax::{MFileSource, TextRange, TextSize};
 use sql_syntax::SqlFileSource;
 use xml_syntax::XmlFileSource;
 
@@ -42,6 +42,34 @@ pub fn format(
 
     let formatted_text = match document.kind() {
         DocumentKind::Module | DocumentKind::Handler | DocumentKind::Report => {
+            let syntax = document.mlang_syntax()?;
+            // Zed sends a zero-width range at a bare cursor. Format the
+            // current line in that case, as VS Code's Format Selection does.
+            let text_range = if text_range.is_empty() {
+                let line = range.start.line as usize;
+                let start = *line_index.newlines.get(line)?;
+                let next_line = line_index
+                    .newlines
+                    .get(line + 1)
+                    .copied()
+                    .unwrap_or_else(|| syntax.text_range_with_trivia().end());
+                let text = syntax
+                    .text_with_trivia()
+                    .slice(TextRange::new(start, next_line))
+                    .to_string();
+                let line = text.trim_end_matches(['\r', '\n']);
+                let end = start + TextSize::of(line);
+                if text_range.start() > end {
+                    return None;
+                }
+                if line.trim().is_empty() {
+                    text_range
+                } else {
+                    TextRange::new(start, end)
+                }
+            } else {
+                text_range
+            };
             let file_source = document
                 .kind()
                 .mlang_file_source()
@@ -55,8 +83,7 @@ pub fn format(
                 .with_bracket_spacing(false.into())
                 .with_selected_range(text_range);
 
-            mlang_formatter::format_range(format_options, &document.mlang_syntax()?, text_range)
-                .ok()?
+            mlang_formatter::format_range(format_options, &syntax, text_range).ok()?
         }
         DocumentKind::Sql => {
             // The document's own source (Postgres + mlang): the formatter also
@@ -182,6 +209,45 @@ mod tests {
 
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].new_text, "var a = 1;");
+    }
+
+    #[test]
+    fn cursor_on_function_name_formats_only_that_function() {
+        let signature = "Функция Сумма(a,b)  {";
+        let text = format!("{signature}\r\nвернуть a+b;\r\n}}\r\n\r\nfunc next(c,d){{}}");
+        let uri = Url::parse("file:///test.prg").unwrap();
+        let document = CurrentDocument::new_mlang(uri, &text, MFileSource::module());
+        let cursor = Position::new(0, 10);
+        let edits = format(&document, formatting_options(), Range::new(cursor, cursor)).unwrap();
+        let line = Range::new(
+            Position::new(0, 0),
+            Position::new(0, signature.encode_utf16().count() as u32),
+        );
+
+        assert_eq!(
+            edits,
+            format(&document, formatting_options(), line).unwrap()
+        );
+        assert_eq!(
+            edits[0].range,
+            Range::new(Position::new(0, 0), Position::new(2, 1))
+        );
+        assert!(edits[0].new_text.contains("Сумма(a, b)"));
+        assert!(edits[0].new_text.contains("a + b;"));
+    }
+
+    #[test]
+    fn cursor_on_blank_mlang_line_leaves_the_document_unchanged() {
+        let text = "func first(a,b){}\r\n  \r\nfunc next(c,d){}";
+        let uri = Url::parse("file:///test.prg").unwrap();
+        let document = CurrentDocument::new_mlang(uri, text, MFileSource::module());
+        let cursor = Position::new(1, 1);
+        let range = Range::new(cursor, cursor);
+
+        assert_eq!(
+            format(&document, formatting_options(), range).unwrap(),
+            [TextEdit::new(range, String::new())]
+        );
     }
 
     #[test]
