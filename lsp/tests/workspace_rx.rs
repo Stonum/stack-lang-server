@@ -5,7 +5,8 @@ mod common;
 use common::TempDir;
 use stack_lang_server::workspace::Workspace;
 use tower_lsp::lsp_types::{
-    GotoDefinitionResponse, HoverContents, Location, MarkedString, Position, Url, WorkspaceFolder,
+    CodeLens, GotoDefinitionResponse, HoverContents, Location, MarkedString, Position, Range, Url,
+    WorkspaceFolder,
 };
 
 const RX: &str = r#"<?xml version="1.1"?>
@@ -184,36 +185,39 @@ impl Fixture {
         markdown
     }
 
-    /// `(line, title, targets)` of each lens; targets as `file:text`.
-    async fn lenses(&self, file: &str) -> Vec<(u32, String, Vec<String>)> {
-        let lenses = self
-            .workspace
+    async fn code_lenses(&self, file: &str) -> Vec<CodeLens> {
+        self.workspace
             .code_lens(&self.uri(file))
             .await
             .expect("code lens")
-            .expect("Some");
-        lenses
+            .expect("Some")
+    }
+
+    /// `(line, title, targets)` of each resource lens; targets as `file:text`.
+    async fn lenses(&self, file: &str) -> Vec<(u32, String, Vec<String>)> {
+        self.code_lenses(file)
+            .await
             .into_iter()
-            // class member lenses of mlang documents are not about resources
-            .filter(|lens| {
-                lens.command
-                    .as_ref()
-                    .is_some_and(|c| c.command != "stack.movetoLine")
-            })
-            .map(|lens| {
+            .filter_map(|lens| {
                 let command = lens.command.expect("a command");
                 let Some(arguments) = command.arguments else {
                     // nothing found: a plain-text lens
                     assert_eq!(command.command, "");
-                    return (lens.range.start.line, command.title, vec![]);
+                    return Some((lens.range.start.line, command.title, vec![]));
                 };
-                assert_eq!(command.command, "stack.goToLocations");
+                assert_eq!(command.command, "editor.action.goToLocations");
+                assert_eq!(arguments.len(), 3);
                 let uri: Url = serde_json::from_value(arguments[0].clone()).unwrap();
                 let position: Position = serde_json::from_value(arguments[1].clone()).unwrap();
                 let locations: Vec<Location> =
                     serde_json::from_value(arguments[2].clone()).unwrap();
-                assert_eq!((uri, position), (self.uri(file), lens.range.start));
-                (lens.range.start.line, command.title, self.texts(&locations))
+                assert_eq!((&uri, position), (&self.uri(file), lens.range.start));
+                assert!(!locations.is_empty());
+                // Class member lenses point back into the same document.
+                if locations.iter().all(|location| location.uri == uri) {
+                    return None;
+                }
+                Some((lens.range.start.line, command.title, self.texts(&locations)))
             })
             .collect()
     }
@@ -360,6 +364,29 @@ async fn no_hover_on_handler_event_labels() {
         .await
         .expect("hover");
     assert_eq!(hover, None);
+}
+
+#[tokio::test]
+async fn member_lens_leads_to_class_declaration() {
+    let file = "prg/class.prg";
+    let source = "\nclass Parent {\n    method() {}\n}\n";
+    let f = Fixture::with("member_lens", &[(file, source)]).await;
+    let lenses = f.code_lenses(file).await;
+    assert_eq!(lenses.len(), 1);
+    let lens = &lenses[0];
+    assert_eq!(lens.range.start.line, 2);
+    let command = lens.command.as_ref().unwrap();
+    let target = Position::new(1, 0);
+    assert_eq!(command.title, "Parent");
+    assert_eq!(command.command, "editor.action.goToLocations");
+    assert_eq!(
+        command.arguments.as_deref().unwrap(),
+        [
+            serde_json::json!(f.uri(file)),
+            serde_json::json!(lens.range.start),
+            serde_json::json!([Location::new(f.uri(file), Range::new(target, target))]),
+        ]
+    );
 }
 
 #[tokio::test]

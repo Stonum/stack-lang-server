@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use ini::Ini;
 use line_index::{LineCol, LineIndex};
 use log::info;
-use serde_json::{Value, json};
+use serde_json::json;
 use thiserror::Error;
 use walkdir::WalkDir;
 
@@ -569,13 +569,6 @@ impl Workspace {
 
     pub async fn code_lens(&self, uri: &Url) -> Result<Option<Vec<CodeLens>>, WorkspaceError> {
         let document = self.get_opened_document(uri).await?;
-        let command = String::from("stack.movetoLine");
-
-        let command_builder = |title: String, line_number: u32| {
-            let args = vec![Value::Number(line_number.into())];
-            Some(Command::new(title, command.clone(), Some(args)))
-        };
-
         // the project lookup runs without holding the document lock
         if let Some(model) = document.rx_semantics() {
             // above the opening tag, even when attributes are on their own lines
@@ -598,6 +591,11 @@ impl Workspace {
             return Ok(Some(lenses));
         }
 
+        let command_builder = |title, position, line| {
+            let target = Position::new(line, 0);
+            let location = Location::new(uri.clone(), Range::new(target, target));
+            location_command(title, uri, position, vec![location])
+        };
         let mut response = get_lens(command_builder, document.definitions());
 
         if document.kind() == DocumentKind::Handler {
@@ -1115,6 +1113,19 @@ impl Links<'_> {
     }
 }
 
+fn location_command(
+    title: String,
+    uri: &Url,
+    position: Position,
+    locations: Vec<Location>,
+) -> Command {
+    Command::new(
+        title,
+        "editor.action.goToLocations".into(),
+        Some(vec![json!(uri), json!(position), json!(locations)]),
+    )
+}
+
 /// A lens leading to `target`, or telling it is not found.
 fn link_lens(
     uri: &Url,
@@ -1133,11 +1144,11 @@ fn link_lens(
                 1 => String::new(),
                 n => format!(" ({n})"),
             };
-            let arguments = vec![json!(uri), json!(range.start), json!(locations)];
-            Command::new(
+            location_command(
                 format!("{label}: {name}{count}"),
-                String::from("stack.goToLocations"),
-                Some(arguments),
+                uri,
+                range.start,
+                locations,
             )
         }
     };

@@ -1,4 +1,4 @@
-use tower_lsp::lsp_types::{CodeLens, Command, SymbolInformation, Url};
+use tower_lsp::lsp_types::{CodeLens, Command, Position, SymbolInformation, Url};
 
 use crate::{CodeSymbolInformation, DefinitionKind, LocationDefinition};
 
@@ -25,7 +25,7 @@ where
 
 pub fn get_lens<'a, F, I, D>(command_builder: F, definitions: I) -> Vec<CodeLens>
 where
-    F: Fn(String, u32) -> Option<Command>,
+    F: Fn(String, Position, u32) -> Command,
     I: IntoIterator<Item = &'a D>,
     D: CodeSymbolInformation + LocationDefinition + 'a,
 {
@@ -34,12 +34,15 @@ where
         .filter(|def| def.kind() != DefinitionKind::Property)
         .filter_map(|def| {
             let container = def.container()?;
-            let title = container.symbol_name();
-            let line = container.range().start.line;
+            let range = def.lsp_range();
 
             Some(CodeLens {
-                range: def.lsp_range(),
-                command: command_builder(title, line),
+                range,
+                command: Some(command_builder(
+                    container.symbol_name(),
+                    range.start,
+                    container.range().start.line,
+                )),
                 data: None,
             })
         })
