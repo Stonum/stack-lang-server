@@ -258,3 +258,55 @@ fn signature_help_for_constructor() {
 fn completion_after_this_lists_class_members() {
     assert_eq!(completion("return this$.p"), ["m", "p", "run"]);
 }
+
+#[test]
+fn constructed_instance_method_resolves_only_to_its_class() {
+    for statement in [
+        r#"new Записи(1, this.month, month, singleThread).$создатьЗапись("", this.getName(item.employeeID), singleThread);"#,
+        r#"(new Записи(1)).$создатьЗапись("", name, true);"#,
+        r#"var records = new Записи(1); records.$создатьЗапись("", name, true);"#,
+        r#"var records; records = new Записи(1); records.$создатьЗапись("", name, true);"#,
+        r#"var records = new ДругиеЗаписи(); records = new Записи(1); records.$создатьЗапись("", name, true);"#,
+        r#"var records = (new Записи(1)); records.$создатьЗапись("", name, true);"#,
+        r#"new Потомок().$создатьЗапись("", name, true);"#,
+    ] {
+        let marked = format!(
+            r#"class Записи {{
+    constructor(...args) {{}}
+    создатьЗапись(value, name, flag) {{}}
+}}
+class ДругиеЗаписи {{
+    создатьЗапись(value, name, flag) {{}}
+}}
+class Потомок extends Записи {{}}
+func use() {{ {statement} }}
+"#
+        );
+        let offset = TextSize::from(marked.find('$').unwrap() as u32);
+        let source = marked.replace('$', "");
+        let file_source = MFileSource::module();
+        let parsed = parse(&source, file_source);
+        assert!(
+            !parsed.has_errors(),
+            "{statement}: {:?}",
+            parsed.diagnostics()
+        );
+        let model = semantics(&LineIndex::new(&source), parsed.syntax(), file_source);
+        let info = identifier_for_offset(parsed.syntax(), offset, file_source).unwrap();
+        let definitions = || model.definitions().map(|d| (uri(), d));
+        let locations = get_declaration(&info, definitions());
+        assert_eq!(locations.len(), 1, "{statement}: {info:?}");
+        assert_eq!(locations[0].range.start.line, 2, "{statement}");
+        assert_eq!(get_hover(&info, definitions()).len(), 1, "{statement}");
+
+        let args_offset = offset + TextSize::from("создатьЗапись(".len() as u32);
+        let (signature_info, argument) =
+            identifier_for_signature_help(parsed.syntax(), args_offset).unwrap();
+        assert_eq!(signature_info, info, "{statement}");
+        assert_eq!(
+            get_signatures(&signature_info, definitions(), argument).len(),
+            1,
+            "{statement}"
+        );
+    }
+}

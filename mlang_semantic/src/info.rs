@@ -382,6 +382,12 @@ fn get_nearest_class_declaration(token: &SyntaxToken<MLanguage>) -> Option<MClas
 
 fn get_nearest_variable_declaration(variable: &AnyMExpression) -> Option<SemanticInfo> {
     let name = match variable {
+        AnyMExpression::MNewExpression(_) => {
+            return find_identifier_from_right_side(variable.syntax().clone());
+        }
+        AnyMExpression::MParenthesizedExpression(expr) => {
+            return get_nearest_variable_declaration(&expr.expression().ok()?);
+        }
         AnyMExpression::MIdentifierExpression(ident) => ident
             .name()
             .ok()?
@@ -535,6 +541,11 @@ fn find_variable_statement(
 }
 
 fn find_identifier_from_right_side(node: SyntaxNode<MLanguage>) -> Option<SemanticInfo> {
+    if let Some(AnyMExpression::MParenthesizedExpression(expr)) = AnyMExpression::cast(node.clone())
+    {
+        return find_identifier_from_right_side(expr.expression().ok()?.into_syntax());
+    }
+
     if let Some(assignment) = MAssignmentExpression::cast(node.clone()) {
         let mut right = assignment.right().ok()?;
         while let AnyMExpression::MAssignmentExpression(assignment) = right {
