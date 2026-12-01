@@ -1,5 +1,17 @@
 **Changelog**
 ===============
+**v0.8.4 - 2026-12-01**
+------------------------------------
+* **Changed**:
+   + LSP: report workspace initialization through standard work-done progress instead of custom status bar notifications
+* **Fixed**:
+   + keep the workspace index up to date when closed files are created, changed or deleted
+   + respect initial workspace folders and the legacy root URI
+   + format code at the cursor when the formatting range is empty
+   + return hover content as a single Markdown string
+   + use consistent CodeLens navigation commands for symbols and resource handlers
+   + mlang: resolve instance methods on variables initialized by class constructor calls
+
 **v0.8.3 - 2026-11-17**
 ------------------------------------
 * **Fixed**:
