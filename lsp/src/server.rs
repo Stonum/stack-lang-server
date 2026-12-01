@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::workspace::{DocumentDiagnostics, IndexRoot, Workspace, WorkspaceError};
 
 use tower_lsp::jsonrpc::{Error, Result};
-use tower_lsp::lsp_types::notification::Notification;
+use tower_lsp::lsp_types::notification::Progress;
+use tower_lsp::lsp_types::request::WorkDoneProgressCreate;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
@@ -42,6 +43,7 @@ struct Startup {
     root_uri: Option<Url>,
     workspace_folders_supported: bool,
     ini_path: Option<String>,
+    work_done_progress: bool,
     code_lens_refresh: bool,
     semantic_tokens_refresh: bool,
     watched_files: Option<DidChangeWatchedFilesClientCapabilities>,
@@ -67,6 +69,11 @@ impl LanguageServer for Backend {
                 .and_then(|w| w.workspace_folders)
                 .unwrap_or(false),
             ini_path: settings.ini_path.clone(),
+            work_done_progress: params
+                .capabilities
+                .window
+                .and_then(|window| window.work_done_progress)
+                .unwrap_or(false),
             code_lens_refresh: settings.lens_enabled
                 && workspace_capabilities
                     .and_then(|w| w.code_lens.as_ref()?.refresh_support)
@@ -335,25 +342,6 @@ impl LanguageServer for Backend {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct StatusBarParams {
-    text: String,
-}
-
-struct StatusBarNotification;
-impl StatusBarNotification {
-    fn create(text: &str) -> StatusBarParams {
-        StatusBarParams {
-            text: text.to_string(),
-        }
-    }
-}
-
-impl Notification for StatusBarNotification {
-    type Params = StatusBarParams;
-    const METHOD: &'static str = "custom/statusBar";
-}
-
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct ServerSettings {
@@ -385,10 +373,33 @@ async fn publish_document(client: &Client, uri: Url, diagnostics: Option<Documen
     }
 }
 
-async fn send_status_bar_notofication(client: &Client, msg: &str) {
-    client
-        .send_notification::<StatusBarNotification>(StatusBarNotification::create(msg))
-        .await;
+async fn create_workspace_progress(client: &Client, supported: bool) -> Option<ProgressToken> {
+    if !supported {
+        return None;
+    }
+
+    let token = ProgressToken::String("stack-workspace-initialization".into());
+    let request = client.send_request::<WorkDoneProgressCreate>(WorkDoneProgressCreateParams {
+        token: token.clone(),
+    });
+    match tokio::time::timeout(Duration::from_secs(5), request).await {
+        Ok(Ok(())) => Some(token),
+        result => {
+            trace!("Could not create workspace initialization progress: {result:?}");
+            None
+        }
+    }
+}
+
+async fn send_progress(client: &Client, token: Option<&ProgressToken>, value: WorkDoneProgress) {
+    if let Some(token) = token {
+        client
+            .send_notification::<Progress>(ProgressParams {
+                token: token.clone(),
+                value: ProgressParamsValue::WorkDone(value),
+            })
+            .await;
+    }
 }
 
 /// Discovers the workspace files and builds the semantic cache
@@ -400,7 +411,17 @@ async fn warm_up_workspace(
 ) {
     let start = Instant::now();
     info!("Start workspace initialization");
-    send_status_bar_notofication(&client, "Workspace initialization - loading settings").await;
+    let progress = create_workspace_progress(&client, startup.work_done_progress).await;
+    send_progress(
+        &client,
+        progress.as_ref(),
+        WorkDoneProgress::Begin(WorkDoneProgressBegin {
+            title: "Workspace initialization".into(),
+            message: Some("loading settings".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
 
     let settings_path = match startup.ini_path.take() {
         Some(path) => Some(path),
@@ -432,7 +453,15 @@ async fn warm_up_workspace(
     };
     workspace.set_workspace_folders(folders.as_deref());
 
-    send_status_bar_notofication(&client, "Workspace initialization - getting files").await;
+    send_progress(
+        &client,
+        progress.as_ref(),
+        WorkDoneProgress::Report(WorkDoneProgressReport {
+            message: Some("getting files".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
 
     let workspace_roots = IndexRoot::from_workspace(folders.as_deref());
     let roots = match settings_path.filter(|path| !path.is_empty()) {
@@ -457,9 +486,13 @@ async fn warm_up_workspace(
         }
         *watched_roots = roots;
 
-        send_status_bar_notofication(
+        send_progress(
             &client,
-            "Workspace initialization - updating semantic information",
+            progress.as_ref(),
+            WorkDoneProgress::Report(WorkDoneProgressReport {
+                message: Some("updating semantic information".into()),
+                ..Default::default()
+            }),
         )
         .await;
         workspace.update_semantic_information().await;
@@ -472,7 +505,12 @@ async fn warm_up_workspace(
         start.elapsed()
     );
 
-    send_status_bar_notofication(&client, "").await;
+    send_progress(
+        &client,
+        progress.as_ref(),
+        WorkDoneProgress::End(WorkDoneProgressEnd::default()),
+    )
+    .await;
 
     refresh_views(&client, &startup).await;
 }

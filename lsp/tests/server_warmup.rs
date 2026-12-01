@@ -108,8 +108,7 @@ impl Client {
     }
 }
 
-/// Everything the server sent until the warm-up cleared the status bar
-/// and made the expected number of requests.
+/// Everything the server sent through the end of warm-up and its refresh requests.
 #[derive(Default)]
 struct WarmUp {
     /// Methods of the requests, in order.
@@ -117,6 +116,8 @@ struct WarmUp {
     /// Diagnostic messages per publish for the watched uri, in order,
     /// each tagged with how many requests came before it.
     published: Vec<(usize, Vec<String>)>,
+    progress_token: Option<Value>,
+    progress: Vec<Value>,
 }
 
 impl WarmUp {
@@ -124,7 +125,7 @@ impl WarmUp {
         client: &mut Client,
         uri: &Url,
         expected_requests: usize,
-        mut answer: impl FnMut(&str) -> Value,
+        mut answer: impl FnMut(&Request) -> Value,
     ) -> Self {
         let mut warm_up = WarmUp::default();
         let mut cleared = false;
@@ -132,9 +133,15 @@ impl WarmUp {
             let message = client.next_from_server().await;
             let params = message.params().cloned().unwrap_or_default();
             match (message.method(), message.id().cloned()) {
+                ("window/workDoneProgress/create", Some(id)) => {
+                    assert!(warm_up.progress_token.is_none());
+                    assert!(params["token"].is_string());
+                    warm_up.progress_token = Some(params["token"].clone());
+                    client.reply(id, Value::Null).await;
+                }
                 (method, Some(id)) => {
                     warm_up.requests.push(method.to_owned());
-                    let result = answer(method);
+                    let result = answer(&message);
                     client.reply(id, result).await;
                 }
                 (PublishDiagnostics::METHOD, None) if params["uri"] == json!(uri) => {
@@ -146,7 +153,12 @@ impl WarmUp {
                         .collect();
                     warm_up.published.push((warm_up.requests.len(), messages));
                 }
-                ("custom/statusBar", None) if params["text"] == "" => cleared = true,
+                ("$/progress", None) => {
+                    assert_eq!(warm_up.progress_token.as_ref(), Some(&params["token"]));
+                    cleared = params["value"]["kind"] == "end";
+                    warm_up.progress.push(params);
+                }
+                ("custom/statusBar", None) => panic!("unexpected legacy status notification"),
                 _ => {}
             }
         }
@@ -167,10 +179,14 @@ async fn warm_up_takes_settings_from_initialize_without_asking_the_client() {
 
     let mut client = Client::new();
     let initialize = json!({
-        "capabilities": { "workspace": {
-            "codeLens": { "refreshSupport": true },
-            "semanticTokens": { "refreshSupport": true },
-        } },
+        "clientInfo": { "name": "Zed" },
+        "capabilities": {
+            "window": { "workDoneProgress": true },
+            "workspace": {
+                "codeLens": { "refreshSupport": true },
+                "semanticTokens": { "refreshSupport": true },
+            },
+        },
         "workspaceFolders": [{ "uri": folder, "name": "w" }],
         "initializationOptions": { "lens_enabled": true, "ini_path": "" },
     });
@@ -179,12 +195,26 @@ async fn warm_up_takes_settings_from_initialize_without_asking_the_client() {
     client.open(&main, MAIN).await;
     client.notify("initialized", json!({})).await;
 
-    let mut warm_up = WarmUp::record(&mut client, &main, 2, |method| match method {
+    let mut warm_up = WarmUp::record(&mut client, &main, 2, |request| match request.method() {
         "workspace/codeLens/refresh" | "workspace/semanticTokens/refresh" => Value::Null,
         other => panic!("unexpected request to the client: {other}"),
     })
     .await;
 
+    let token = warm_up.progress_token.as_ref().expect("a progress token");
+    assert_eq!(
+        warm_up.progress,
+        [
+            json!({"token": token, "value": {
+                "kind": "begin", "title": "Workspace initialization", "message": "loading settings"
+            }}),
+            json!({"token": token, "value": {"kind": "report", "message": "getting files"}}),
+            json!({"token": token, "value": {
+                "kind": "report", "message": "updating semantic information"
+            }}),
+            json!({"token": token, "value": {"kind": "end"}}),
+        ]
+    );
     warm_up.requests.sort();
     assert_eq!(
         warm_up.requests,
@@ -214,14 +244,15 @@ async fn warm_up_asks_the_client_when_initialize_has_no_settings() {
 
     let mut client = Client::new();
     let initialize = json!({
-        "capabilities": {},
+        "clientInfo": { "name": "Visual Studio Code" },
+        "capabilities": { "window": { "workDoneProgress": true } },
         "initializationOptions": { "lens_enabled": true },
     });
     client.request("initialize", initialize).await;
     client.open(&main, MAIN).await;
     client.notify("initialized", json!({})).await;
 
-    let warm_up = WarmUp::record(&mut client, &main, 2, |method| match method {
+    let warm_up = WarmUp::record(&mut client, &main, 2, |request| match request.method() {
         "workspace/configuration" => json!([""]),
         "workspace/workspaceFolders" => json!([{ "uri": folder, "name": "w" }]),
         other => panic!("unexpected request to the client: {other}"),
@@ -232,8 +263,61 @@ async fn warm_up_asks_the_client_when_initialize_has_no_settings() {
         warm_up.requests,
         ["workspace/configuration", "workspace/workspaceFolders"]
     );
+    assert_eq!(
+        warm_up
+            .progress
+            .iter()
+            .map(|params| params["value"]["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["begin", "report", "report", "end"]
+    );
     let (_, warm) = warm_up.published.last().expect("a publish after warm-up");
     assert!(warm.iter().any(|m| is_arity_error(m)), "got {warm:?}");
+}
+
+#[tokio::test]
+async fn warm_up_continues_without_a_progress_token() {
+    let dir = TempDir::new("warm_up_without_progress");
+    dir.write("lib.prg", HELPER);
+    let folder = Url::from_file_path(&dir.0).unwrap();
+
+    for supports_progress in [false, true] {
+        let mut client = Client::new();
+        client
+            .request(
+                "initialize",
+                json!({
+                    "capabilities": {
+                        "window": {"workDoneProgress": supports_progress},
+                        "workspace": {"semanticTokens": {"refreshSupport": true}},
+                    },
+                    "workspaceFolders": [{"uri": folder, "name": "test"}],
+                    "initializationOptions": {"ini_path": ""},
+                }),
+            )
+            .await;
+        client.notify("initialized", json!({})).await;
+
+        if supports_progress {
+            let create = client.next_from_server().await;
+            assert_eq!(create.method(), "window/workDoneProgress/create");
+            client
+                .responses
+                .send(Response::from_error(
+                    create.id().unwrap().clone(),
+                    tower_lsp::jsonrpc::Error::method_not_found(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let refresh = client.next_from_server().await;
+        assert_eq!(refresh.method(), "workspace/semanticTokens/refresh");
+        client
+            .reply(refresh.id().unwrap().clone(), Value::Null)
+            .await;
+        assert_eq!(client.symbol_names().await, ["Helper"]);
+    }
 }
 
 #[tokio::test]
@@ -277,15 +361,16 @@ async fn initial_workspace_roots_respect_explicit_folders_and_legacy_root_uri() 
         ),
     ];
 
-    for (params, expected) in cases {
+    for (mut params, expected) in cases {
         let mut client = Client::new();
+        params["capabilities"]["window"] = json!({"workDoneProgress": true});
         let response = client.request("initialize", params).await;
         let capability =
             &response.result().unwrap()["capabilities"]["workspace"]["workspaceFolders"];
         assert_eq!(capability, &json!({"supported": true}));
         client.notify("initialized", json!({})).await;
-        WarmUp::record(&mut client, &uri(&first), 0, |method| {
-            panic!("unexpected request to the client: {method}")
+        WarmUp::record(&mut client, &uri(&first), 0, |request| {
+            panic!("unexpected request to the client: {request:?}")
         })
         .await;
         assert_eq!(client.symbol_names().await, expected);
@@ -310,15 +395,18 @@ async fn hover_sends_one_markdown_string_for_any_number_of_matches() {
         .request(
             "initialize",
             json!({
-                "capabilities": {"textDocument": {"hover": {"contentFormat": ["markdown"]}}},
+                "capabilities": {
+                    "window": {"workDoneProgress": true},
+                    "textDocument": {"hover": {"contentFormat": ["markdown"]}}
+                },
                 "workspaceFolders": [{"uri": folder, "name": "test"}],
                 "initializationOptions": {"ini_path": ""}
             }),
         )
         .await;
     client.notify("initialized", json!({})).await;
-    WarmUp::record(&mut client, &caller, 0, |method| {
-        panic!("unexpected request to the client: {method}")
+    WarmUp::record(&mut client, &caller, 0, |request| {
+        panic!("unexpected request to the client: {request:?}")
     })
     .await;
     client
@@ -372,9 +460,12 @@ async fn registered_watchers_keep_closed_hdl_and_rx_current() {
         .request(
             "initialize",
             json!({
-                "capabilities": { "workspace": { "didChangeWatchedFiles": {
-                    "dynamicRegistration": true, "relativePatternSupport": true
-                }}},
+                "capabilities": {
+                    "window": {"workDoneProgress": true},
+                    "workspace": {"didChangeWatchedFiles": {
+                        "dynamicRegistration": true, "relativePatternSupport": true
+                    }}
+                },
                 "workspaceFolders": [{
                     "uri": Url::from_file_path(&editor.0).unwrap(), "name": "editor"
                 }],
@@ -383,34 +474,24 @@ async fn registered_watchers_keep_closed_hdl_and_rx_current() {
         )
         .await;
     client.notify("initialized", json!({})).await;
-    loop {
-        let request = client.next_from_server().await;
-        if request.method() == "client/registerCapability" {
-            let params = &request.params().unwrap()["registrations"][0];
-            assert_eq!(params["method"], "workspace/didChangeWatchedFiles");
-            let watchers = params["registerOptions"]["watchers"].as_array().unwrap();
-            assert_eq!(watchers.len(), 2);
-            for (watcher, (path, recursive)) in watchers.iter().zip([("prg", true), ("rx", false)])
-            {
-                let glob = &watcher["globPattern"];
-                assert_eq!(
-                    glob["baseUri"],
-                    json!(Url::from_directory_path(project.0.join(path)).unwrap())
-                );
-                assert_eq!(
-                    glob["pattern"].as_str().unwrap().starts_with("**/"),
-                    recursive
-                );
-            }
-            client
-                .reply(request.id().unwrap().clone(), Value::Null)
-                .await;
-            break;
+    WarmUp::record(&mut client, &probe, 1, |request| {
+        assert_eq!(request.method(), "client/registerCapability");
+        let params = &request.params().unwrap()["registrations"][0];
+        assert_eq!(params["method"], "workspace/didChangeWatchedFiles");
+        let watchers = params["registerOptions"]["watchers"].as_array().unwrap();
+        assert_eq!(watchers.len(), 2);
+        for (watcher, (path, recursive)) in watchers.iter().zip([("prg", true), ("rx", false)]) {
+            let glob = &watcher["globPattern"];
+            assert_eq!(
+                glob["baseUri"],
+                json!(Url::from_directory_path(project.0.join(path)).unwrap())
+            );
+            assert_eq!(
+                glob["pattern"].as_str().unwrap().starts_with("**/"),
+                recursive
+            );
         }
-        assert!(request.id().is_none(), "unexpected request: {request:?}");
-    }
-    WarmUp::record(&mut client, &probe, 0, |method| {
-        panic!("unexpected request to the client: {method}")
+        Value::Null
     })
     .await;
     client.open(&probe, HANDLER).await;
