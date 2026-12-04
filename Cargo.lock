@@ -1483,6 +1483,7 @@ dependencies = [
  "mlang_parser",
  "mlang_semantic",
  "mlang_syntax",
+ "regex",
  "rust-ini",
  "serde",
  "serde_json",

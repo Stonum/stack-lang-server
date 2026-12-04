@@ -441,6 +441,50 @@ impl Workspace {
             .map(|entry| Arc::clone(entry.value()))
     }
 
+    pub(crate) async fn transform_sql(
+        &self,
+        params: crate::sql_transform::TransformParams,
+    ) -> tower_lsp::jsonrpc::Result<Option<tower_lsp::lsp_types::WorkspaceEdit>> {
+        let opened = self
+            .opened(&params.uri)
+            .ok_or_else(|| tower_lsp::jsonrpc::Error::invalid_params("Document is not open"))?;
+        let current = opened.current.read().await;
+        if current.version != params.version {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                "Document version changed",
+            ));
+        }
+        Ok(crate::sql_transform::edit(
+            &Self::document_text(&current.document),
+            &params,
+        ))
+    }
+
+    fn document_text(document: &CurrentDocument) -> String {
+        if let Some(root) = document.mlang_syntax() {
+            root.to_string()
+        } else if let Some(root) = document.sql_syntax() {
+            root.to_string()
+        } else if let Some(root) = document.xml_syntax() {
+            root.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub async fn sql_code_actions(
+        &self,
+        params: tower_lsp::lsp_types::CodeActionParams,
+        namespace: &str,
+    ) -> tower_lsp::lsp_types::CodeActionResponse {
+        let Some(opened) = self.opened(&params.text_document.uri) else {
+            return vec![];
+        };
+        let current = opened.current.read().await;
+        let text = Self::document_text(&current.document);
+        crate::sql_transform::code_actions(&text, current.version, params, namespace)
+    }
+
     pub async fn get_opened_document(
         &self,
         uri: &Url,

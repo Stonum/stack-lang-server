@@ -23,6 +23,7 @@ pub struct Backend {
     workspace: Arc<Workspace>,
     startup: Mutex<Startup>,
     watched_roots: WatchedRoots,
+    sql_transform_namespace: Mutex<String>,
 }
 
 impl Backend {
@@ -32,6 +33,7 @@ impl Backend {
             workspace: Arc::new(Workspace::new()),
             startup: Mutex::default(),
             watched_roots: WatchedRoots::default(),
+            sql_transform_namespace: Mutex::new("stack".into()),
         }
     }
 }
@@ -61,6 +63,10 @@ impl LanguageServer for Backend {
             settings = new_settings;
         }
 
+        *self.sql_transform_namespace.lock().unwrap() = settings
+            .sql_transform_namespace
+            .clone()
+            .unwrap_or_else(|| "stack".into());
         let workspace_capabilities = params.capabilities.workspace.as_ref();
         let startup = Startup {
             folders: params.workspace_folders,
@@ -90,7 +96,7 @@ impl LanguageServer for Backend {
         let mut capabilities = ServerCapabilities {
             text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
             execute_command_provider: Some(ExecuteCommandOptions {
-                commands: vec!["dummy.do_something".to_string()],
+                commands: vec!["stack.sqlTransform".to_string()],
                 work_done_progress_options: Default::default(),
             }),
             workspace: Some(WorkspaceServerCapabilities {
@@ -101,6 +107,10 @@ impl LanguageServer for Backend {
                 file_operations: None,
             }),
             definition_provider: Some(OneOf::Left(true)),
+            code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+                code_action_kinds: Some(vec![CodeActionKind::REFACTOR_REWRITE]),
+                ..Default::default()
+            })),
             document_symbol_provider: Some(OneOf::Left(true)),
             workspace_symbol_provider: Some(OneOf::Left(true)),
             references_provider: Some(OneOf::Left(true)),
@@ -286,6 +296,40 @@ impl LanguageServer for Backend {
         handle_document_result(self.workspace.format(&file_uri, range, options).await)
     }
 
+    async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
+        trace!(
+            "execute_command {} {:?}",
+            &params.command, &params.arguments
+        );
+
+        if params.command != "stack.sqlTransform" {
+            return Err(Error::invalid_params("Unknown command"));
+        }
+        let argument = params
+            .arguments
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invalid_params("Expected SQL transform parameters"))?;
+        let params = serde_json::from_value(argument)
+            .map_err(|error| Error::invalid_params(error.to_string()))?;
+        let edit = self.workspace.transform_sql(params).await?;
+        Ok(Some(
+            serde_json::to_value(edit).map_err(|_| Error::internal_error())?,
+        ))
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        trace!(
+            "code_action {} {:?} {:?}",
+            &params.text_document.uri, &params.range, &params.context
+        );
+
+        let namespace = self.sql_transform_namespace.lock().unwrap().clone();
+        Ok(Some(
+            self.workspace.sql_code_actions(params, &namespace).await,
+        ))
+    }
+
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         let file_uri = params.text_document.uri;
         trace!("code_lens {}", &file_uri);
@@ -345,6 +389,7 @@ impl LanguageServer for Backend {
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct ServerSettings {
+    sql_transform_namespace: Option<String>,
     lens_enabled: bool,
     /// `None` from older clients that don't send it -- then it is requested.
     ini_path: Option<String>,
