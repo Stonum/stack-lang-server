@@ -1,5 +1,12 @@
 **Changelog**
 ===============
+**v0.8.5 - 2026-12-04**
+------------------------------------
+* **Added**:
+   + shared SQL transformations through the `stack.sqlTransform` LSP command: toggle Stack table references for PostgreSQL and MS SQL, and convert bracketed field names to double quotes
+   + SQL transformation code actions (`refactor.rewrite`) for selections or the whole document when the range is empty
+   + versioned edits with stale-document and overlapping-selection checks; multiple selections share a single toggle direction
+
 **v0.8.4 - 2026-12-01**
 ------------------------------------
 * **Changed**:
