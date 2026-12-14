@@ -11,7 +11,6 @@ impl_format_with_rule!(MReportFile, FormatMReportFile);
 impl FormatNodeRule<MReportFile> for FormatMReportFile {
     fn fmt_fields(&self, node: &MReportFile, f: &mut MFormatter) -> FormatResult<()> {
         let MReportFileFields { reports, eof_token } = node.as_fields();
-        print!("hey");
         write!(
             f,
             [
