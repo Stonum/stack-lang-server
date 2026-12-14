@@ -229,9 +229,9 @@ dependencies = [
 
 [[package]]
 name = "biome_rowan"
-version = "0.7.0"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df0e3e42077e62c78b462e4fafad357ff0605272e140aeac0cb691da8806b137"
+checksum = "c7924c76ecb112d914d12d5abfcd331e1d27e1e6c7f121a1156c424be0e735f0"
 dependencies = [
  "biome_text_edit",
  "biome_text_size",
@@ -242,9 +242,9 @@ dependencies = [
 
 [[package]]
 name = "biome_text_edit"
-version = "0.7.0"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2a152565aa5957c14ad7eec3f5690f497e54eb8388751be3e3e1ba13ef41b86"
+checksum = "167681c87564a84c3ac6667620b0c3b2ca55dc624685514b71c7260195e8f759"
 dependencies = [
  "biome_text_size",
  "serde",
@@ -253,9 +253,9 @@ dependencies = [
 
 [[package]]
 name = "biome_text_size"
-version = "0.7.0"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da78aa2aad0960ae0a934893b972e539c738fb1c542dd20c0a63d5eaf73a0e20"
+checksum = "a58611c6c133f5aae22188530d19ea5f7adff035a4b97bcbb92ce7de404a2a74"
 dependencies = [
  "serde",
 ]
